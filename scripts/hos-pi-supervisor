@@ -127,8 +127,8 @@ def configure(worker, control, extension, args):
     }}})
 
 
-def build_command(worker, spec, control, args, model, bridge):
-    native = [*worker["package_cli"](spec.package_prefix), "--mode", "rpc",
+def build_command(worker, spec, control, args, model, bridge, *, native_ui=False):
+    native = [*worker["package_cli"](spec.package_prefix),
               "--provider", PROVIDER, "--model", MODEL, "--thinking", args.effort,
               "--session-dir", "/session", "--no-extensions",
               "--offline", "--no-approve", "--no-skills", "--no-mcp",
@@ -139,7 +139,11 @@ def build_command(worker, spec, control, args, model, bridge):
         native += ["--append-system-prompt", "/control/role.txt", "--no-builtin-tools", "--extension", EXTENSION]
     if args.session_id is not None:
         native += ["--session-id", args.session_id]
-    sandbox = worker["sandbox"](spec, control, native, model)
+    if native_ui:
+        native += ["--extension", "/control/hos-terminal-guard.mjs"]
+    else:
+        native += ["--mode", "rpc"]
+    sandbox = worker["sandbox"](spec, control, native, model, interactive=native_ui)
     if bridge is not None:
         position = sandbox.index("--")
         sandbox[position:position] = ["--ro-bind", str(bridge), "/hos-supervisor.sock",
@@ -154,9 +158,9 @@ def process(pid):
     return {"pid": pid, "start": fields[19]}, int(fields[1])
 
 
-def exact_node(child, native):
+def exact_node(child, native, *, terminal_fds=None):
     expected_binary = os.stat(native[0])
-    expected_pipes = (os.fstat(child.stdin.fileno()), os.fstat(child.stdout.fileno()))
+    expected_io = tuple(map(os.fstat, terminal_fds or (child.stdin.fileno(), child.stdout.fileno())))
     pending = deque([child.pid])
     visited = set()
     matches = []
@@ -168,16 +172,60 @@ def exact_node(child, native):
         try:
             raw = (tree / "cmdline").read_bytes()
             # The pinned stock CLI sets process.title to "pi", overwriting argv.
-            # Match both actual RPC pipe inodes and the executable inside our own process tree.
+            # Match both actual input/output inodes and the executable inside our process tree.
             if (raw.rstrip(b"\0") == b"pi" and os.path.samestat((tree / "exe").stat(), expected_binary)
                     and all(os.path.samestat((tree / "fd" / str(index)).stat(), pipe)
-                            for index, pipe in enumerate(expected_pipes))):
+                            for index, pipe in enumerate(expected_io))):
                 matches.append(process(pid)[0])
             pending.extend(map(int, (tree / "task" / str(pid) / "children").read_text().split()))
         except (FileNotFoundError, ProcessLookupError):
             continue
     require(len(matches) == 1, "The exact native Pi supervisor process could not be verified")
     return matches[0]
+
+
+def stop_child(child):
+    if child.stdin is not None:
+        with contextlib.suppress(OSError):
+            child.stdin.close()
+    try:
+        child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        child.terminate()
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+def native_chat(command, native, sockets, signals):
+    terminal_fds = (sys.stdin.fileno(), sys.stdout.fileno())
+    settings = termios.tcgetattr(terminal_fds[0])
+    try:
+        with subprocess.Popen(command, env={"PATH": "/usr/bin:/bin"}, start_new_session=True, umask=0o077) as child:
+            try:
+                deadline = time.monotonic() + START_LIMIT
+                while child.poll() is None and not signals.stop:
+                    try:
+                        node = exact_node(child, native, terminal_fds=terminal_fds)
+                    except (OSError, RuntimeError):
+                        require(time.monotonic() < deadline, "Native Pi chat did not start")
+                        time.sleep(0.025)
+                    else:
+                        verify_socket_mounts(node["pid"], sockets)
+                        break
+                while child.poll() is None and not signals.stop:
+                    try:
+                        return child.wait(timeout=0.1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                return child.returncode or 0
+            finally:
+                stop_child(child)
+    finally:
+        with contextlib.suppress(OSError, termios.error):
+            termios.tcsetattr(terminal_fds[0], termios.TCSANOW, settings)
 
 
 class FramedInput:
@@ -490,7 +538,14 @@ def launch(args, worker, signals):
     with tempfile.TemporaryDirectory(prefix="pi-control-", dir=model.parent) as directory:
         control = Path(directory)
         configure(worker, control, extension, args)
-        command, native = build_command(worker, spec, control, args, model, bridge)
+        native_ui = args.interactive and sys.stdin.isatty() and sys.stdout.isatty()
+        if native_ui:
+            (control / "hos-terminal-guard.mjs").write_text(
+                "export default function (pi) {\n" + worker["TUI_GUARDS"] + "}\n"
+            )
+        command, native = build_command(worker, spec, control, args, model, bridge, native_ui=native_ui)
+        if native_ui:
+            return native_chat(command, native, sockets, signals)
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               env={"PATH": "/usr/bin:/bin"}, start_new_session=True, umask=0o077) as child:
             try:
@@ -523,17 +578,7 @@ def launch(args, worker, signals):
                     print("Pi ready." if args.interactive else "Pi supervisor ready.", flush=True)
                     return terminal(worker, rpc, args, session, sessions, signals, source)
             finally:
-                with contextlib.suppress(OSError):
-                    child.stdin.close()
-                try:
-                    child.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    child.terminate()
-                    try:
-                        child.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        child.kill()
-                        child.wait()
+                stop_child(child)
 
 
 def main():

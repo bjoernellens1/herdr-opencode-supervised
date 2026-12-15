@@ -1032,7 +1032,7 @@ def sandbox(spec, control, argv, relay=None, *, writable=None, test_packages=(),
            "PI_CODING_AGENT_DIR": "/agent", "XDG_CACHE_HOME": "/tmp", "XDG_STATE_HOME": "/tmp",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
            "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
-    if spec.role in TEST_ROLES:
+    if getattr(spec, "role", None) in TEST_ROLES:
         env["PYTEST_ADDOPTS"] = "-p no:cacheprovider"
     if test_packages:
         for path in test_packages:
